@@ -30,6 +30,12 @@ DEALINGS IN THE SOFTWARE.
 """
 
 import argparse
+import asyncio
+from collections import deque
+from dataclasses import dataclass
+import logging
+import re
+import time
 import datetime
 import discord
 import os
@@ -140,11 +146,150 @@ def LogFilter(line):
         return ''
 
 
-def file_tail(channel, filename):
-    rval = ''
-    for line in Pygtail(filename, full_lines=True, copytruncate=True, paranoid=True):
-        rval += LogFilter(line)
-    return rval
+WINDOW = 300
+QUIET = 60
+LIMIT = 100
+LOG = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ +(\w+) +- (.*)')
+HEADER = 'Corrupt train detected ... lead unit ='
+SORT = 'Error sorting rail list.'
+TILE = 'In the vicinity of Tile:'
+DETAIL = re.compile(r'Unit count=(\d+) sortedCount=(\d+) couplings=(\d+) ControlRV=(\S+)')
+
+
+@dataclass
+class Incident:
+    label: str
+    last: float
+    due: float
+    repeats: int = 0
+    total: int = 0
+
+
+class Alerts:
+    def __init__(self, log_filter, poll=10):
+        self.quiet = max(QUIET, poll * 2)
+        self.filter = log_filter
+        self.queue = deque()
+        self.active = {}
+        self.pending = deque()
+
+    def push(self, message, expires=None):
+        if len(self.queue) >= LIMIT:
+            # Prefer evicting repetitive alerts over ordinary session messages.
+            index = next((i for i, (deadline, _) in enumerate(self.queue)
+                          if deadline is not None), None)
+            if index is None and expires is not None:
+                return
+            del self.queue[index or 0]
+            logging.warning("Logbot queue full, dropped one notification")
+        self.queue.append((expires, message))
+
+    def pop(self, now):
+        while self.queue:
+            deadline, message = self.queue.popleft()
+            if deadline is None or now < deadline:
+                return message
+
+    def record(self, label, message, stamp, now):
+        if now - stamp >= WINDOW:
+            return
+        incident = self.active.get(label)
+        if incident is None:
+            if len(self.active) >= LIMIT:
+                del self.active[min(self.active, key=lambda k: self.active[k].last)]
+            self.active[label] = Incident(label, stamp, now + WINDOW)
+            self.push(message, stamp + WINDOW)
+        else:
+            incident.last = max(stamp, incident.last)
+            incident.repeats += 1
+            incident.total += 1
+
+    def flush(self, now, tile=''):
+        stamp, timestamp, detail, _ = self.pending.popleft()
+        match = DETAIL.search(detail)
+        label = 'Corrupt train'
+        if match:
+            units, reachable, couplings, car = match.groups()
+            label += f' {car}'
+            detail = f'{units} units | {reachable} reachable | {couplings} couplings'
+        elif detail:
+            label += ' ' + detail
+        if tile:
+            label += f' at tile {tile}'
+        self.record(label, f'🚂 {timestamp} | {label} | {detail}'.rstrip(' |'), stamp, now)
+
+    def scan(self, lines, now):
+        for line in lines:
+            match = LOG.match(line)
+            if not match:
+                filtered = self.filter(line)
+                if filtered:
+                    self.push(filtered.strip())
+                continue
+            timestamp, level, body = match.groups()
+            body = body.strip()
+            try:
+                stamp = datetime.datetime.fromisoformat(timestamp).timestamp()
+            except ValueError:
+                continue
+            # Concurrent checks can emit header/header/detail/detail/tile/tile.
+            while self.pending and abs(stamp - self.pending[0][0]) > 2:
+                self.flush(now)
+            if self.pending and body.startswith(TILE):
+                self.flush(now, body[len(TILE):].strip())
+                continue
+            if body.startswith(SORT):
+                header = next((p for p in self.pending if not p[2]), None)
+                if header is not None:
+                    header[2] = body
+                    continue
+            if body == HEADER or body.startswith(SORT):
+                if len(self.pending) >= LIMIT:
+                    self.flush(now)
+                self.pending.append([stamp, timestamp, '' if body == HEADER else body, now])
+                continue
+            try:
+                filtered = self.filter(line)
+            except IndexError:
+                logging.warning("Skipping malformed Run8 event")
+                continue
+            if not filtered:
+                continue
+            if level == 'ERROR' or 'Corrupt train detected' in body or body.startswith(TILE):
+                self.record(body, filtered.strip(), stamp, now)
+            else:
+                self.push(filtered.strip())
+
+        # Allow a partial diagnostic one more poll to receive its tile.
+        while self.pending and now > self.pending[0][3]:
+            self.flush(now)
+        for key, item in list(self.active.items()):
+            if now - item.last >= self.quiet:
+                if item.total:
+                    self.push(f'✅ {item.label} — no repeats for {self.quiet}s. '
+                              f'{item.total} duplicates suppressed in total.', now + WINDOW)
+                del self.active[key]
+            elif now >= item.due:
+                if item.repeats:
+                    self.push(f'⚠️ {item.label} — {item.repeats} duplicates suppressed '
+                              'since last alert.', now + WINDOW)
+                item.repeats = 0
+                item.due = now + WINDOW
+
+
+async def send_alert(client, main, spawn, message):
+    destinations = [main]
+    if spawn and spawn != main and 'random AI' in message:
+        destinations.append(spawn)
+    for channel_id in destinations:
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            logging.warning("Channel %s unavailable", channel_id)
+            continue
+        try:
+            await channel.send(message[:2000])
+        except discord.HTTPException:
+            logging.exception("Discord delivery failed for channel %s", channel_id)
 
 
 if __name__ == '__main__':
@@ -172,33 +317,39 @@ if __name__ == '__main__':
     client = discord.Client(intents=discord.Intents.default())
 
 
+    alerts = Alerts(LogFilter, args.wait)
+    ready = asyncio.Event()
+
     @client.event
     async def on_ready():
-        tdstr = datetime.datetime.now().strftime("%H:%M:%S %m-%d-%Y")
-        print(f'Discord bot [{client.user}] is starting {tdstr}')
-        channel = client.get_channel(args.channel)
-        await channel.send(f'LOGBOT starting {tdstr}')
-        scan_log.start()
-        if args.hb_timer != 0:
+        if not scan_log.is_running():
+            alerts.push(f'LOGBOT starting {time.ctime()}')
+            ready.set()
+            scan_log.start()
+        if not deliver.is_running():
+            deliver.start()
+        if args.hb_timer and not report_size.is_running():
             report_size.start()
 
     @tasks.loop(seconds=args.wait)
     async def scan_log():
-        file = args.file
-        channel = client.get_channel(args.channel)
-        if args.spawn:
-            spawn_channel = client.get_channel(args.spawn)
-        else:
-            spawn_channel = client.get_channel(args.channel)
-        rstr = file_tail(channel, file)
-        if len(rstr) > 0:
-            try:
-                for line in rstr.splitlines():
-                    if 'random AI' in line and args.spawn:
-                        await spawn_channel.send(line.strip())
-                    await channel.send(line.strip())
-            except discord.HTTPException as e:
-                print(f'Error sending message to discord channel {channel} : {e}')
+        try:
+            alerts.scan(Pygtail(args.file, full_lines=True, copytruncate=True,
+                                paranoid=True), time.time())
+        except OSError:
+            logging.exception("Unable to read Run8 log")
+        if alerts.queue:
+            ready.set()
+
+    @tasks.loop()
+    async def deliver():
+        await ready.wait()
+        await client.wait_until_ready()
+        message = alerts.pop(time.time())
+        if message:
+            await send_alert(client, args.channel, args.spawn, message)
+        if not alerts.queue:
+            ready.clear()
 
     @tasks.loop(minutes=args.hb_timer)
     async def report_size():
