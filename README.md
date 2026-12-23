@@ -10,6 +10,26 @@ TITLE Log Bot XXXX
 python "X:\PATH\TO\Run8LoggerXXXX.py" -f "X:\PATH\TO\Run8.log" -t YOUR_DISCORD_BOT_KEY -c YOUR_CHANNEL_IDENTIFIER
 pause
 ```
+# Repeated alerts
+
+Keep using the same batch file. Replace the script while the bot is stopped
+and keep the existing log offset. No new packages or services are required.
+
+The bot combines the corrupt-train warning, sorting details and tile into
+one alert. It sends the first occurrence, summarizes repeats every five
+minutes, and reports the total after a minute without repeats (at least
+two polling intervals). Silence does not confirm that the train was repaired.
+Other matching ERROR messages are grouped by message text.
+
+Run the bot in the same time zone as the Run8 log. Repetitive diagnostics
+older than five minutes are skipped. The bot keeps up to 100 pending
+notifications in memory, dropping diagnostics first, then the oldest
+ordinary message if needed. Restarting clears pending messages and counts.
+The original log is unchanged.
+
+Run the offline tests with `python -m unittest discover -v` (Python 3.8+
+with discord.py and pygtail installed).
+
 # Switches:
 --file / -f `<location and file name of Run8 log file>`
 
